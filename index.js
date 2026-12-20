@@ -1,9 +1,9 @@
 /**
- * 自动生图台 · SillyTavern 扩展
- * 聊天时自动（或手动）把剧情画成一张图：
- *   聊天正文 -> 电脑上的生图台（/api/write 写姿势 tag）-> 黑短发熟女 gloss 工作流（LoRA v2 第 8 轮）-> 贴回聊天
+ * 自动生图台 · SillyTavern 扩展 v0.2.0
  *
- * 依赖电脑端：ComfyUI(8188) + 生图台(8190) + lan_proxy(8189)，模型 blkstyle_v2_ep008.safetensors
+ * 聊天剧情 -> 生图台写提示词 + 维护角色外貌库 -> 黑短发熟女 gloss 工作流 -> 图片内嵌回对应楼层
+ *
+ * 电脑端依赖：ComfyUI(8188) + 生图台(8190) + lan_proxy(8189)，模型 blkstyle_v2_ep008.safetensors
  */
 
 import { extension_settings } from '../../../extensions.js';
@@ -12,21 +12,24 @@ import { eventSource, event_types } from '../../../events.js';
 
 const MODULE = 'auto_image_studio';
 const LOG = '[自动生图台]';
+const VERSION = '0.2.0';
 const DEFAULT_BASE = 'http://192.168.1.4:8189';
 
-const DEFAULT_SETTINGS = {
-    base: DEFAULT_BASE,
-    auto: true,
-    every: 1,
-    cooldown: 45,
-    minLen: 60,
-    size: 'portrait',
-    extra: '',
-    lastTags: '',
-};
+const DEFAULT_SUBJECT =
+    '1girl, mature female, solo, short black hair, bob cut, blunt bangs, red eyes, ' +
+    'detailed face, detailed eyes, black off-shoulder dress, long sleeves, high slit';
+const DEFAULT_SCENE = 'indoor, library, bookshelf, window, warm sunlight, backlighting';
+
+const NEG_BASE =
+    'out of frame, cropped, face cut off, head out of frame, worst quality, low quality, lowres, ' +
+    'bad anatomy, bad hands, extra digits, extra limbs, missing fingers, fused fingers, mutated, ' +
+    'deformed, watermark, signature, text, jpeg artifacts, blurry, multiple views, plastic, 3d render, ' +
+    'smile, smiling, grin, smirk, laughing, happy expression, teeth, child, loli, teen, young, petite, ' +
+    'cel shading, flat color, vivid colors, 3d render, plastic, deformed face, bad face, ' +
+    'asymmetrical eyes, cross-eyed, ugly, extra people, duplicate character';
 
 /* ------------------------------------------------------------------ *
- * 工作流模板：与生图台 gloss 档一致（Illustrious-XL + blkstyle_v2_ep008 + 1.35x 二遍）
+ * 工作流模板（job 接口同生图台 gloss 档）
  * ------------------------------------------------------------------ */
 
 const WF_TEMPLATE = {
@@ -34,23 +37,13 @@ const WF_TEMPLATE = {
     2: {
         class_type: 'CLIPTextEncode',
         inputs: {
-            text: 'warmgloss, 1girl, mature female, solo, short black hair, bob cut, blunt bangs, red eyes, ' +
-                'detailed face, detailed eyes, black off-shoulder dress, long sleeves, high slit, indoor, ' +
-                'library, bookshelf, window, warm sunlight, backlighting, film grain, painterly, %prompt%',
+            text: 'warmgloss, %subject%, %scene%, film grain, painterly, %prompt%',
             clip: ['12', 1],
         },
     },
     3: {
         class_type: 'CLIPTextEncode',
-        inputs: {
-            text: 'out of frame, cropped, face cut off, head out of frame, worst quality, low quality, lowres, ' +
-                'bad anatomy, bad hands, extra digits, extra limbs, missing fingers, fused fingers, mutated, ' +
-                'deformed, watermark, signature, text, jpeg artifacts, blurry, multiple views, plastic, 3d render, ' +
-                'smile, smiling, grin, smirk, laughing, happy expression, teeth, child, loli, teen, young, petite, ' +
-                'cel shading, flat color, vivid colors, 3d render, plastic, deformed face, bad face, ' +
-                'asymmetrical eyes, cross-eyed, ugly, extra people, duplicate character',
-            clip: ['12', 1],
-        },
+        inputs: { text: '%negative%', clip: ['12', 1] },
     },
     4: { class_type: 'EmptyLatentImage', inputs: { width: '%width%', height: '%height%', batch_size: 1 } },
     5: {
@@ -82,14 +75,14 @@ const WF_TEMPLATE = {
 };
 
 /* ------------------------------------------------------------------ *
- * 提示词规范（只写姿势/景别/视线/表情，固定人物场景由工作流负责）
+ * 提示词规范
  * ------------------------------------------------------------------ */
 
 const SPEC_FOR_SERVER = [
     '【本次任务】上面是一段聊天剧情。从里面挑一个最适合画成一张图的瞬间（优先最后一段），写成一张图的提示词。',
-    '【固定配方，禁止重复写】人物固定为黑短发齐刘海熟女、红瞳、黑色露肩长袖高开叉裙；场景固定为暖光书房；画风固定。这些已由工作流写好，你一个字都不要写。',
+    '【固定配方，禁止重复写】画面的人数与外貌、当前服装、场景、画风都由外部工作流固定提供。你只负责这个画面的动作。',
     '【只写这些】核心动作 -> 辅助姿态 -> 景别 -> 视线 -> 冷脸表情 -> 手部道具/局部。合计 6~16 个英文小写 danbooru 短 tag，逗号分隔，多词用空格。',
-    '【绝对不能写】人数词(1girl/solo/2girls/mature female/woman等)；任何发型发色瞳色词；任何服装词；任何场景光线画风质量词(library/bookshelf/window/sunlight/warm/painterly/masterpiece等)；任何笑容类词(smile/smiling/grin/smirk/laughing/happy/blush/open mouth)。',
+    '【绝对不能写】人数词(1girl/solo/2girls/1boy/mature female/woman等)；任何发型发色瞳色体型词；任何服装词；任何场景光线画风质量词(library/bookshelf/window/sunlight/warm/painterly/masterpiece等)；任何笑容类词(smile/smiling/grin/smirk/laughing/happy/blush/open mouth)。',
     '【景别】只写一个：close-up / upper body / medium shot / cowboy shot / full body / wide shot，且要容得下动作（坐姿、涉及腿、跪姿至少 medium shot 或 full body）。',
     '【视线】只写一个：looking at viewer / looking away / looking down / looking up / looking back / closed eyes。',
     '【表情】只写一个冷脸词：expressionless / serious / frown / pout / half-closed eyes。',
@@ -98,14 +91,14 @@ const SPEC_FOR_SERVER = [
 
 const SPEC_FOR_ST = [
     '你是 danbooru tag 编写员。把下面的聊天剧情挑一个最适合画的瞬间，写成一张图的姿势提示词。',
-    '固定配方（黑短发齐刘海熟女、红瞳、黑裙、暖光书房、画风）已经由工作流写好，禁止输出：人数词、发型发色瞳色、服装、场景、光线、画风、质量词、任何笑容词。',
+    '固定配方（人数外貌、服装、场景、画风）已经由工作流写好，禁止输出：人数词、发型发色瞳色体型、服装、场景、光线、画风、质量词、任何笑容词。',
     '只写：核心动作 -> 辅助姿态 -> 一个景别(close-up/upper body/medium shot/cowboy shot/full body/wide shot) -> 一个视线(looking at viewer/looking away/looking down/looking at viewer等) -> 一个冷脸表情(expressionless/serious/frown/pout/half-closed eyes) -> 手部道具。',
     '6~16 个英文小写 tag，逗号分隔。只输出这一行 tag，不要解释、不要引号、不要换行。',
 ].join('\n');
 
-// 保护固定配方：过滤掉模型可能多写的冲突词
-const FORBIDDEN = [
-    /\b(1girl|1boy|2girls|2boys|3girls|multiple girls|multiple boys|solo|mature female|woman|women|female|male|girl|boy|loli|child)\b/i,
+// 只允许姿势/景别/视线/表情/道具：过滤掉模型多写的冲突词
+const POSE_FORBIDDEN = [
+    /\b(1girl|1boy|1other|2girls|2boys|3girls|multiple girls|multiple boys|solo|mature female|woman|women|female|male|girl|boy|loli|child)\b/i,
     /\bhair\b|bangs|\bbob cut\b|ponytail|twintails?|braids?|ahoge/i,
     /\b(black|red|blue|green|brown|blonde|white|silver|grey|gray|pink|purple|orange|golden|amber) (hair|eyes)\b/i,
     /\bdress(es|ed)?\b|off[- ]shoulder|long sleeves?|high slit|uniform|skirt|shirt|clothes|clothing|outfit/i,
@@ -114,9 +107,36 @@ const FORBIDDEN = [
     /\b(masterpiece|best quality|high quality|very aesthetic|absurdres|highres|detailed|4k|8k|cinematic|bokeh|depth of field|soft shading|semi-realistic|warmgloss|painterly)\b/i,
 ];
 
+const ANALYZE_SYSTEM = `你是剧情插画的角色与画面分析员。读下面这段剧情（可能是中文小说片段），只输出一个 JSON 对象，不要解释、不要 markdown、不要代码块。
+输出格式：
+{"characters":[{"name":"角色的名字","aliases":["别名或称呼"],"gender":"female|male|other","appearance":"英文 danbooru 外貌 tag","outfit":"英文 danbooru 当前服装 tag"}],"size":"portrait|landscape"}
+规则：
+1. 只收录这段剧情里实际在场、有名字或被明确指代的角色；旁白、群体、路人不收录。没有就输出空数组 []。
+2. appearance 只写固定外貌：体型、发色发型、瞳色、脸型、肤色、年龄感、兽耳/角/伤疤等永久特征。用英文小写 danbooru 短 tag，逗号分隔。例如：mature female, short black hair, bob cut, blunt bangs, red eyes, large breasts。不要写服装、表情、动作、场景、画风、质量词。剧情没写到的永久特征不要瞎编，空着即可。
+3. outfit 只写当前这场戏穿的衣服，英文短 tag，例如：black off-shoulder dress, long sleeves, high slit。
+4. 如果【已知角色档案】里已有同名角色，appearance 必须原样照抄档案里的值，不要改写；outfit 按本段剧情更新。
+5. size：画面更适合竖构图 portrait 还是横构图 landscape。
+6. name 必须用剧情原文里的名字。
+【已知角色档案】
+%known%`;
+
 /* ------------------------------------------------------------------ *
  * 设置
  * ------------------------------------------------------------------ */
+
+const DEFAULT_SETTINGS = {
+    base: DEFAULT_BASE,
+    auto: true,
+    every: 1,
+    cooldown: 45,
+    minLen: 60,
+    size: 'portrait',
+    extra: '',
+    lastTags: '',
+    autoPool: true,
+    scene: DEFAULT_SCENE,
+    pool: [],
+};
 
 function settings() {
     if (!extension_settings[MODULE]) {
@@ -124,14 +144,19 @@ function settings() {
     }
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
         if (extension_settings[MODULE][k] === undefined) {
-            extension_settings[MODULE][k] = v;
+            extension_settings[MODULE][k] = structuredClone(v);
         }
+    }
+    if (!Array.isArray(extension_settings[MODULE].pool)) {
+        extension_settings[MODULE].pool = [];
     }
     return extension_settings[MODULE];
 }
 
 function persist() {
-    getContext().saveSettingsDebounced();
+    try {
+        getContext().saveSettingsDebounced();
+    } catch { /* ignore */ }
 }
 
 function baseUrl() {
@@ -153,6 +178,7 @@ function notify(msg, type = 'info') {
 }
 
 let pillTimer = null;
+
 function showPill(text) {
     let el = document.getElementById('ais-pill');
     if (!el) {
@@ -173,6 +199,10 @@ function hidePill() {
     }
 }
 
+function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 function cleanText(s) {
     return String(s || '')
         .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
@@ -184,18 +214,21 @@ function cleanText(s) {
 function cleanTagToken(t) {
     let s = String(t || '').trim();
     s = s.replace(/^[-*•\d.\s]+/, '');
-    s = s.replace(/^\(([^:()]+):[\d.]+\)$/, '$1');
+    while (/\(([^()]+):[\d.]+\)/.test(s)) {
+        s = s.replace(/\(([^()]+):[\d.]+\)/g, '$1');
+    }
+    s = s.replace(/^[()\s]+|[()\s]+$/g, '');
     s = s.replace(/^["'`]+|["'`]+$/g, '');
     return s.trim();
 }
 
-function filterTags(raw) {
+function filterPoseTags(raw) {
     const seen = new Set();
     const out = [];
     for (const piece of String(raw || '').split(/[,\n，]+/)) {
         const t = cleanTagToken(piece);
         if (!t) continue;
-        if (FORBIDDEN.some(re => re.test(t))) continue;
+        if (POSE_FORBIDDEN.some(re => re.test(t))) continue;
         const key = t.toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -205,8 +238,131 @@ function filterTags(raw) {
     return out;
 }
 
+// 外貌/服装字段的清洗：不套姿势过滤，只清掉明显不该出现的词
+const FIELD_FORBIDDEN = /\b(smile|smiling|grin|laughing|happy|blush|masterpiece|best quality|absurdres|highres|warmgloss|painterly)\b/i;
+
+function cleanFieldTags(raw) {
+    const seen = new Set();
+    const out = [];
+    for (const piece of String(raw || '').split(/[,\n，]+/)) {
+        const t = cleanTagToken(piece);
+        if (!t) continue;
+        if (FIELD_FORBIDDEN.test(t)) continue;
+        const key = t.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(t);
+        if (out.length >= 24) break;
+    }
+    return out.join(', ');
+}
+
+function parseJsonLoose(raw) {
+    let s = String(raw || '');
+    s = s.replace(/<think(?:ing)?\b[\s\S]*?<\/think(?:ing)?>/gi, '');
+    s = s.replace(/```[a-z]*\s*/gi, '').replace(/```/g, '').trim();
+    const i = s.indexOf('{');
+    const j = s.lastIndexOf('}');
+    if (i < 0 || j <= i) throw new Error('模型没有返回 JSON');
+    return JSON.parse(s.slice(i, j + 1));
+}
+
 /* ------------------------------------------------------------------ *
- * 生成提示词 tag
+ * 角色外貌库
+ * ------------------------------------------------------------------ */
+
+function poolEntries() {
+    return settings().pool;
+}
+
+function matchPoolByText(text) {
+    const pool = poolEntries();
+    return pool.filter(e => e && e.name && (
+        text.includes(e.name) || (Array.isArray(e.aliases) && e.aliases.some(a => a && text.includes(a)))
+    ));
+}
+
+function knownPoolPrompt(text) {
+    const known = matchPoolByText(text);
+    if (!known.length) return '（无）';
+    return known.slice(0, 8).map(e =>
+        `- ${e.name} | gender: ${e.gender || 'female'} | appearance: ${e.appearance || '（未记录）'} | outfit: ${e.outfit || '（未记录）'}`
+    ).join('\n');
+}
+
+function mergePool(extracted) {
+    const pool = poolEntries();
+    const touched = [];
+    for (const raw of extracted || []) {
+        const name = String(raw?.name || '').trim();
+        if (!name) continue;
+        const aliases = (Array.isArray(raw.aliases) ? raw.aliases : [])
+            .map(x => String(x || '').trim()).filter(x => x && x !== name).slice(0, 8);
+        let e = pool.find(x =>
+            x.name === name ||
+            (Array.isArray(x.aliases) && x.aliases.includes(name)) ||
+            aliases.includes(x.name)
+        );
+        const gender = raw.gender === 'male' ? 'male' : (raw.gender === 'other' ? 'other' : 'female');
+        const app = cleanFieldTags(raw.appearance);
+        const outfit = cleanFieldTags(raw.outfit);
+        if (!e) {
+            e = {
+                id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+                name,
+                aliases,
+                gender,
+                appearance: app,
+                outfit,
+                updatedAt: Date.now(),
+            };
+            pool.push(e);
+        } else {
+            if (!e.appearance && app) e.appearance = app;
+            if (outfit) e.outfit = outfit;
+            if (!e.gender) e.gender = gender;
+            e.aliases = Array.from(new Set([...(e.aliases || []), ...aliases])).filter(x => x && x !== e.name).slice(0, 10);
+            e.updatedAt = Date.now();
+        }
+        touched.push(e);
+    }
+    if (touched.length) persist();
+    return touched;
+}
+
+function resolvePresent(analysisChars, text) {
+    const pool = poolEntries();
+    const names = (analysisChars || []).map(c => String(c?.name || '').trim()).filter(Boolean);
+    const found = [];
+    for (const n of names) {
+        const e = pool.find(x => x.name === n || (Array.isArray(x.aliases) && x.aliases.includes(n)));
+        if (e && !found.includes(e)) found.push(e);
+    }
+    if (found.length) return found.slice(0, 3);
+    return matchPoolByText(text).slice(0, 3);
+}
+
+function buildSubject(chars) {
+    if (!chars || !chars.length) return DEFAULT_SUBJECT;
+    const list = chars.slice(0, 3);
+    if (list.length === 1) {
+        const c = list[0];
+        const head = c.gender === 'male' ? '1boy, solo' : '1girl, solo';
+        return [head, c.appearance, c.outfit].filter(Boolean).join(', ');
+    }
+    const girls = list.filter(c => c.gender !== 'male').length;
+    const boys = list.filter(c => c.gender === 'male').length;
+    const head = [];
+    if (girls) head.push(girls > 1 ? `${girls}girls` : '1girl');
+    if (boys) head.push(boys > 1 ? `${boys}boys` : '1boy');
+    if (girls > 1) head.push('multiple girls');
+    if (boys > 1) head.push('multiple boys');
+    const body = list.map(c => [c.appearance, c.outfit].filter(Boolean).join(', ')).filter(Boolean);
+    return [head.join(', '), ...body].filter(Boolean).join(', ');
+}
+
+/* ------------------------------------------------------------------ *
+ * 剧情分析 & 提示词
  * ------------------------------------------------------------------ */
 
 function buildSourceText(ctx, index) {
@@ -220,6 +376,22 @@ function buildSourceText(ctx, index) {
     }
     parts.push('剧情正文：' + cleanText(msg.mes).slice(-1300));
     return parts.join('\n\n');
+}
+
+async function analyzeStory(text) {
+    const ctx = getContext();
+    if (typeof ctx.generateRaw !== 'function') throw new Error('当前酒馆版本不支持 generateRaw');
+    const sys = ANALYZE_SYSTEM.replace('%known%', knownPoolPrompt(text));
+    const raw = await ctx.generateRaw({
+        systemPrompt: sys,
+        prompt: '【剧情片段】\n' + text,
+        responseLength: 700,
+        quietToLoud: false,
+    });
+    const data = parseJsonLoose(raw);
+    const characters = Array.isArray(data.characters) ? data.characters : [];
+    const size = data.size === 'landscape' ? 'landscape' : 'portrait';
+    return { characters, size };
 }
 
 async function tagsFromServer(text) {
@@ -250,7 +422,7 @@ async function tagsFromServer(text) {
     if (data.source === 'local') {
         throw new Error('生图台没配大模型 API key，写不出贴合剧情的 tag');
     }
-    const tags = filterTags(data.prompt || '');
+    const tags = filterPoseTags(data.prompt || '');
     if (!tags.length) throw new Error('生图台返回的提示词过滤后为空');
     return tags;
 }
@@ -268,7 +440,7 @@ async function tagsFromST(text) {
     line = line.replace(/^```[a-z]*\s*/i, '').replace(/```$/, '').trim();
     line = line.split('\n').map(s => s.trim()).filter(Boolean)[0] || '';
     line = line.replace(/^(prompt|tags?)\s*[:：]\s*/i, '').replace(/^["']|["']$/g, '');
-    const tags = filterTags(line);
+    const tags = filterPoseTags(line);
     if (!tags.length) throw new Error('酒馆模型没写出可用的 tag');
     return tags;
 }
@@ -278,11 +450,10 @@ async function buildTags(text) {
         return await tagsFromServer(text);
     } catch (e) {
         console.warn(LOG, '生图台写提示词失败，改试酒馆当前模型', e);
-        const firstErr = e;
         try {
             return await tagsFromST(text);
         } catch (e2) {
-            throw new Error(firstErr?.message || e2?.message || String(e2));
+            throw new Error(e?.message || e2?.message || String(e2));
         }
     }
 }
@@ -291,9 +462,20 @@ async function buildTags(text) {
  * ComfyUI（经生图台 /comfy 代理）
  * ------------------------------------------------------------------ */
 
-function buildWorkflow(tags, w, h, seed) {
+function buildNegative(count) {
+    if (count <= 1) return NEG_BASE;
+    return NEG_BASE
+        .replace(/\s*,\s*extra people\b/gi, '')
+        .replace(/\s*,\s*duplicate character\b/gi, '');
+}
+
+function buildWorkflow({ subject, scene, tags, w, h, seed, count }) {
     const wf = structuredClone(WF_TEMPLATE);
-    wf['2'].inputs.text = wf['2'].inputs.text.replace('%prompt%', tags);
+    wf['2'].inputs.text = wf['2'].inputs.text
+        .replace('%subject%', subject)
+        .replace('%scene%', scene)
+        .replace('%prompt%', tags);
+    wf['3'].inputs.text = buildNegative(count);
     wf['4'].inputs.width = w;
     wf['4'].inputs.height = h;
     wf['5'].inputs.seed = seed;
@@ -381,18 +563,100 @@ async function saveToST(base64, filename) {
     return data.path;
 }
 
-async function appendImageMessage(ctx, path, meta) {
-    const mes = {
-        name: '自动生图台',
-        is_user: false,
-        is_system: true,
-        send_date: Date.now(),
-        mes: `![](${path})`,
-        extra: { auto_image_studio: meta },
-    };
-    ctx.chat.push(mes);
-    ctx.addOneMessage(mes, { scroll: true });
-    await ctx.saveChat();
+/* ------------------------------------------------------------------ *
+ * 楼层内嵌图
+ * ------------------------------------------------------------------ */
+
+function messageImages(msg) {
+    return Array.isArray(msg?.extra?.auto_image_studio?.images) ? msg.extra.auto_image_studio.images : [];
+}
+
+async function attachImage(ctx, index, info, replaceId) {
+    const msg = ctx.chat[index];
+    if (!msg) throw new Error('消息不存在');
+    if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
+    const slot = msg.extra.auto_image_studio || (msg.extra.auto_image_studio = {});
+    if (!Array.isArray(slot.images)) slot.images = [];
+    const id = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const entry = { id, ...info };
+    if (replaceId) {
+        const at = slot.images.findIndex(x => x.id === replaceId);
+        if (at >= 0) slot.images[at] = entry;
+        else slot.images.push(entry);
+    } else {
+        slot.images.push(entry);
+    }
+    if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+    renderImageCards();
+}
+
+async function removeImage(ctx, index, id) {
+    const msg = ctx.chat[index];
+    const images = msg?.extra?.auto_image_studio?.images;
+    if (!Array.isArray(images)) return;
+    msg.extra.auto_image_studio.images = images.filter(x => x.id !== id);
+    if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+    renderImageCards();
+}
+
+function renderImageCards() {
+    const ctx = getContext();
+    const chat = ctx.chat || [];
+    for (const el of document.querySelectorAll('#chat .mes')) {
+        const idx = Number(el.getAttribute('mesid'));
+        if (!Number.isInteger(idx)) continue;
+        const msg = chat[idx];
+        const images = messageImages(msg);
+        const block = el.querySelector('.mes_block');
+        let box = el.querySelector('.ais-gallery');
+        if (!images.length || !block) {
+            if (box) box.remove();
+            continue;
+        }
+        if (!box) {
+            box = document.createElement('div');
+            box.className = 'ais-gallery';
+            const textEl = block.querySelector('.mes_text');
+            if (textEl && textEl.parentElement === block) {
+                textEl.insertAdjacentElement('afterend', box);
+            } else {
+                block.appendChild(box);
+            }
+        }
+        const sig = JSON.stringify(images.map(i => i.id));
+        if (box.dataset.sig === sig) continue;
+        box.dataset.sig = sig;
+        box.innerHTML = images.map(im => `
+            <div class="ais-card" data-mes="${idx}" data-id="${escapeHtml(im.id)}">
+                <a class="ais-card-img" href="${escapeHtml(im.path)}" target="_blank" rel="noopener">
+                    <img src="${escapeHtml(im.path)}" alt="插图" loading="lazy">
+                </a>
+                <div class="ais-card-bar">
+                    <button type="button" class="ais-mini" data-act="redraw">重绘</button>
+                    <button type="button" class="ais-mini" data-act="delete">删除</button>
+                    <details class="ais-tags"><summary>tag</summary><div>${escapeHtml(im.tags || '')}</div></details>
+                </div>
+            </div>`).join('');
+    }
+}
+
+function bindGalleryClicks() {
+    document.addEventListener('click', async e => {
+        const btn = e.target?.closest?.('.ais-card [data-act]');
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const card = btn.closest('.ais-card');
+        const mesId = Number(card?.dataset.mes);
+        const id = card?.dataset.id;
+        if (!Number.isInteger(mesId) || !id) return;
+        const act = btn.dataset.act;
+        if (act === 'delete') {
+            await removeImage(getContext(), mesId, id);
+        } else if (act === 'redraw') {
+            generateForMessage(mesId, { replaceId: id });
+        }
+    }, true);
 }
 
 /* ------------------------------------------------------------------ *
@@ -421,13 +685,50 @@ async function generateForMessage(index, opts = {}) {
         setStatus('写提示词…');
         showPill('自动生图台：写提示词…');
         const text = buildSourceText(ctx, index);
-        const tags = await buildTags(text);
+
+        let analysis = null;
+        let tags;
+        if (settings().autoPool) {
+            const [tagsRes, analysisRes] = await Promise.allSettled([
+                buildTags(text),
+                analyzeStory(text),
+            ]);
+            if (tagsRes.status === 'rejected') throw tagsRes.reason;
+            tags = tagsRes.value;
+            if (analysisRes.status === 'fulfilled') {
+                analysis = analysisRes.value;
+            } else {
+                console.warn(LOG, '角色分析失败，本次沿用已有档案', analysisRes.reason);
+            }
+        } else {
+            tags = await buildTags(text);
+        }
+
+        let present = [];
+        if (analysis && analysis.characters.length) {
+            if (settings().autoPool) mergePool(analysis.characters);
+            present = resolvePresent(analysis.characters, text);
+        } else {
+            present = matchPoolByText(text).slice(0, 3);
+        }
+
+        const count = present.length || 1;
+        const subject = buildSubject(present);
+        const scene = String(settings().scene || '').trim() || DEFAULT_SCENE;
+
+        let sizeKey = settings().size;
+        if (sizeKey === 'auto') {
+            sizeKey = analysis?.size === 'landscape' ? 'landscape' : 'portrait';
+        }
+        const [w, h] = sizeKey === 'landscape' ? [1216, 832] : [832, 1216];
+        const seed = Math.floor(Math.random() * 2 ** 31);
+        const wf = buildWorkflow({
+            subject, scene, tags: tags.join(', '), w, h, seed, count,
+        });
+
         settings().lastTags = tags.join(', ');
         persist();
-
-        const [w, h] = settings().size === 'landscape' ? [1216, 832] : [832, 1216];
-        const seed = Math.floor(Math.random() * 2 ** 31);
-        const wf = buildWorkflow(tags.join(', '), w, h, seed);
+        renderPool();
 
         setStatus('提交任务…');
         showPill('自动生图台：提交任务…');
@@ -448,7 +749,16 @@ async function generateForMessage(index, opts = {}) {
         const b64 = await fetchBase64(viewUrl(img));
         const path = await saveToST(b64, `autoimg-${Date.now()}`);
         const ms = Date.now() - t0;
-        await appendImageMessage(ctx, path, { tags, seed, ms, size: settings().size });
+        await attachImage(ctx, index, {
+            path,
+            tags: tags.join(', '),
+            subject,
+            chars: present.map(c => c.name),
+            seed,
+            size: sizeKey,
+            ms,
+            ts: Date.now(),
+        }, opts.replaceId);
 
         setStatus(`完成 ${Math.round(ms / 1000)} 秒：${tags.join(', ')}`, 'ok');
         if (!opts.auto) notify(`画好了（${Math.round(ms / 1000)} 秒）`, 'success');
@@ -527,7 +837,10 @@ function observeChat() {
     let timer = null;
     new MutationObserver(() => {
         clearTimeout(timer);
-        timer = setTimeout(injectMessageButtons, 300);
+        timer = setTimeout(() => {
+            injectMessageButtons();
+            renderImageCards();
+        }, 300);
     }).observe(el, { childList: true, subtree: true });
 }
 
@@ -556,10 +869,11 @@ function addMenuItem() {
 }
 
 /* ------------------------------------------------------------------ *
- * 设置面板
+ * 设置面板 + 角色库界面
  * ------------------------------------------------------------------ */
 
 let els = {};
+let editingId = null;
 
 function setStatus(text, kind = '') {
     if (!els.status) return;
@@ -578,6 +892,138 @@ function bindSetting(id, key, transform, eventName = 'change') {
         if (transform) v = transform(v);
         settings()[key] = v;
         persist();
+    });
+}
+
+function renderPool() {
+    const list = document.getElementById('ais_pool_list');
+    const countEl = document.getElementById('ais_pool_count');
+    if (!list) return;
+    const pool = poolEntries();
+    if (countEl) countEl.textContent = `（${pool.length} 人）`;
+    if (!pool.length) {
+        list.innerHTML = '<div class="ais-hint">还没有角色。开启「自动维护角色池」后，AI 回复里出现的有名角色会自动建档；也可以手动添加。</div>';
+        return;
+    }
+    list.innerHTML = pool.map(e => `
+        <div class="ais-pool-row" data-id="${escapeHtml(e.id)}">
+            <div class="ais-pool-info">
+                <div class="ais-pool-name">${escapeHtml(e.name)} <span class="ais-pool-gender">${escapeHtml(e.gender || 'female')}</span></div>
+                <div class="ais-pool-desc">外貌：${escapeHtml(e.appearance || '（未记录）')}</div>
+                <div class="ais-pool-desc">服装：${escapeHtml(e.outfit || '（未记录）')}</div>
+            </div>
+            <div class="ais-pool-actions">
+                <button type="button" class="ais-mini" data-pool-act="edit">编辑</button>
+                <button type="button" class="ais-mini" data-pool-act="delete">删除</button>
+            </div>
+        </div>`).join('');
+}
+
+function openPoolEditor(id) {
+    const editor = document.getElementById('ais_pool_editor');
+    if (!editor) return;
+    const entry = id ? poolEntries().find(e => e.id === id) : null;
+    editingId = entry ? entry.id : null;
+    document.getElementById('ais_pedit_name').value = entry?.name || '';
+    document.getElementById('ais_pedit_gender').value = entry?.gender || 'female';
+    document.getElementById('ais_pedit_appearance').value = entry?.appearance || '';
+    document.getElementById('ais_pedit_outfit').value = entry?.outfit || '';
+    editor.style.display = 'block';
+    document.getElementById('ais_pedit_name').focus();
+}
+
+function closePoolEditor() {
+    const editor = document.getElementById('ais_pool_editor');
+    if (editor) editor.style.display = 'none';
+    editingId = null;
+}
+
+function savePoolEditor() {
+    const name = document.getElementById('ais_pedit_name').value.trim();
+    if (!name) {
+        notify('角色名不能为空', 'warning');
+        return;
+    }
+    const gender = document.getElementById('ais_pedit_gender').value;
+    const appearance = cleanFieldTags(document.getElementById('ais_pedit_appearance').value);
+    const outfit = cleanFieldTags(document.getElementById('ais_pedit_outfit').value);
+    const pool = poolEntries();
+    if (editingId) {
+        const e = pool.find(x => x.id === editingId);
+        if (e) {
+            e.name = name;
+            e.gender = gender;
+            e.appearance = appearance;
+            e.outfit = outfit;
+            e.updatedAt = Date.now();
+        }
+    } else {
+        if (pool.some(x => x.name === name)) {
+            notify('已有同名角色，直接编辑那一条就行', 'warning');
+            return;
+        }
+        pool.push({
+            id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+            name,
+            aliases: [],
+            gender,
+            appearance,
+            outfit,
+            updatedAt: Date.now(),
+        });
+    }
+    persist();
+    renderPool();
+    closePoolEditor();
+}
+
+function bindPoolUI() {
+    const list = document.getElementById('ais_pool_list');
+    if (list) {
+        list.addEventListener('click', async e => {
+            const btn = e.target?.closest?.('[data-pool-act]');
+            if (!btn) return;
+            const row = btn.closest('.ais-pool-row');
+            const id = row?.dataset.id;
+            if (!id) return;
+            const act = btn.dataset.poolAct;
+            if (act === 'edit') {
+                openPoolEditor(id);
+            } else if (act === 'delete') {
+                const entry = poolEntries().find(x => x.id === id);
+                if (!entry) return;
+                if (!window.confirm(`删除角色「${entry.name}」？`)) return;
+                settings().pool = poolEntries().filter(x => x.id !== id);
+                persist();
+                renderPool();
+                if (editingId === id) closePoolEditor();
+            }
+        });
+    }
+    document.getElementById('ais_pool_add')?.addEventListener('click', () => openPoolEditor(null));
+    document.getElementById('ais_pool_save')?.addEventListener('click', savePoolEditor);
+    document.getElementById('ais_pool_cancel')?.addEventListener('click', closePoolEditor);
+    document.getElementById('ais_pool_extract')?.addEventListener('click', async () => {
+        const idx = lastAIIndex();
+        if (idx < 0) {
+            notify('没找到可用的 AI 回复', 'warning');
+            return;
+        }
+        const ctx = getContext();
+        const text = buildSourceText(ctx, idx);
+        setStatus('分析剧情角色中…');
+        try {
+            const data = await analyzeStory(text);
+            if (!data.characters.length) {
+                setStatus('这段剧情里没识别到有名有姓的角色', 'warn');
+                return;
+            }
+            mergePool(data.characters);
+            renderPool();
+            setStatus(`已整理 ${data.characters.length} 个角色：${data.characters.map(c => c.name).join('、')}`, 'ok');
+        } catch (e) {
+            setStatus('分析失败：' + (e?.message || e), 'err');
+        }
     });
 }
 
@@ -623,13 +1069,19 @@ function buildPanel() {
             <div class="ais-row">
                 <label for="ais_auto">自动出图</label>
                 <input id="ais_auto" type="checkbox">
-                <span class="ais-hint" style="margin:0">每条 AI 回复后自动画一张（遵循下面的间隔、冷却和字数）</span>
+                <span class="ais-hint" style="margin:0">每条 AI 回复后自动画一张，图直接嵌在那条回复下面</span>
+            </div>
+            <div class="ais-row">
+                <label for="ais_pool_auto">维护角色池</label>
+                <input id="ais_pool_auto" type="checkbox">
+                <span class="ais-hint" style="margin:0">自动识别剧情里的角色、记录外貌和当前服装，出图时套用</span>
             </div>
             <div class="ais-row">
                 <label for="ais_size">画幅</label>
                 <select id="ais_size">
                     <option value="portrait">竖图 832×1216（二遍后 1120×1640）</option>
                     <option value="landscape">横图 1216×832（二遍后 1640×1120）</option>
+                    <option value="auto">自动（由角色分析判断竖/横）</option>
                 </select>
             </div>
             <div class="ais-row">
@@ -645,6 +1097,11 @@ function buildPanel() {
                 <input id="ais_minlen" type="number" min="0" max="2000" step="10">
             </div>
             <div class="ais-row">
+                <label for="ais_scene">固定场景词</label>
+                <input id="ais_scene" type="text" placeholder="${DEFAULT_SCENE}">
+            </div>
+            <div class="ais-hint">写死在每张图里的环境/光线 tag（英文逗号分隔），默认是暖光书房。</div>
+            <div class="ais-row">
                 <label for="ais_extra">额外要求</label>
                 <textarea id="ais_extra" placeholder="可选，例如：镜头更近一点 / 多画手部动作（不要写人物外貌服装）"></textarea>
             </div>
@@ -653,7 +1110,40 @@ function buildPanel() {
                 <button id="ais_draw_last" class="ais-btn" type="button">画最后一条回复</button>
             </div>
             <div id="ais_status" class="ais-status"></div>
-            <div class="ais-hint">提示：每条 AI 消息的“⋯”菜单里也有一个魔法棒按钮，点它画那一条。出图在电脑上，电脑需开机并运行生图台。</div>
+
+            <div class="ais-section-title">角色外貌库 <span id="ais_pool_count"></span></div>
+            <div id="ais_pool_list" class="ais-pool-list"></div>
+            <div class="ais-btns">
+                <button id="ais_pool_add" class="ais-btn" type="button">＋ 添加角色</button>
+                <button id="ais_pool_extract" class="ais-btn" type="button">从最后回复提取</button>
+            </div>
+            <div id="ais_pool_editor" class="ais-pool-editor">
+                <div class="ais-row">
+                    <label for="ais_pedit_name">角色名</label>
+                    <input id="ais_pedit_name" type="text" placeholder="剧情里的名字">
+                </div>
+                <div class="ais-row">
+                    <label for="ais_pedit_gender">性别</label>
+                    <select id="ais_pedit_gender">
+                        <option value="female">女</option>
+                        <option value="male">男</option>
+                        <option value="other">其他</option>
+                    </select>
+                </div>
+                <div class="ais-row ais-row-top">
+                    <label for="ais_pedit_appearance">固定外貌</label>
+                    <textarea id="ais_pedit_appearance" placeholder="英文 tag，如 mature female, short black hair, bob cut, blunt bangs, red eyes"></textarea>
+                </div>
+                <div class="ais-row ais-row-top">
+                    <label for="ais_pedit_outfit">当前服装</label>
+                    <textarea id="ais_pedit_outfit" placeholder="英文 tag，如 black off-shoulder dress, long sleeves, high slit"></textarea>
+                </div>
+                <div class="ais-btns">
+                    <button id="ais_pool_save" class="ais-btn" type="button">保存角色</button>
+                    <button id="ais_pool_cancel" class="ais-btn" type="button">取消</button>
+                </div>
+            </div>
+            <div class="ais-hint">角色外貌库保存在酒馆设置里，同一台酒馆的所有聊天共用；出图时按剧情里出场的角色自动套用外貌与服装，单人/多人都按人数拼接。每条 AI 回复的“⋯”菜单里也有魔法棒按钮，点它单独画那一条；图下方可重绘/删除/看 tag。</div>
         </div>
     `;
     host.appendChild(panel);
@@ -661,10 +1151,12 @@ function buildPanel() {
 
     bindSetting('ais_base', 'base', v => String(v || '').trim());
     bindSetting('ais_auto', 'auto', null);
+    bindSetting('ais_pool_auto', 'autoPool', null);
     bindSetting('ais_size', 'size', null);
     bindSetting('ais_every', 'every', v => Math.max(1, parseInt(v, 10) || 1));
     bindSetting('ais_cooldown', 'cooldown', v => Math.max(0, parseInt(v, 10) || 0));
     bindSetting('ais_minlen', 'minLen', v => Math.max(0, parseInt(v, 10) || 0));
+    bindSetting('ais_scene', 'scene', v => String(v || '').trim(), 'input');
     bindSetting('ais_extra', 'extra', v => String(v || ''), 'input');
 
     document.getElementById('ais_test').addEventListener('click', testConnection);
@@ -676,6 +1168,8 @@ function buildPanel() {
         }
         generateForMessage(idx);
     });
+    bindPoolUI();
+    renderPool();
 }
 
 /* ------------------------------------------------------------------ *
@@ -688,23 +1182,36 @@ jQuery(async () => {
         buildPanel();
         addMenuItem();
         bindMessageButtonClick();
+        bindGalleryClicks();
         observeChat();
         injectMessageButtons();
+        renderImageCards();
 
         eventSource.on(event_types.MESSAGE_RECEIVED, index => {
             try { onMessageReceived(index); } catch (e) { console.error(LOG, e); }
         });
         eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => {
-            setTimeout(injectMessageButtons, 0);
+            setTimeout(() => {
+                injectMessageButtons();
+                renderImageCards();
+            }, 0);
         });
         eventSource.on(event_types.CHAT_CHANGED, () => {
             aiCount = 0;
             lastRunAt = 0;
-            setTimeout(injectMessageButtons, 200);
+            setTimeout(() => {
+                injectMessageButtons();
+                renderImageCards();
+            }, 200);
         });
+        eventSource.on(event_types.MESSAGE_SWIPED, () => setTimeout(renderImageCards, 0));
+        eventSource.on(event_types.MESSAGE_UPDATED, () => setTimeout(renderImageCards, 0));
 
-        setTimeout(injectMessageButtons, 1500);
-        console.log(LOG, '已加载 v0.1.0');
+        setTimeout(() => {
+            injectMessageButtons();
+            renderImageCards();
+        }, 1500);
+        console.log(LOG, '已加载 v' + VERSION);
     } catch (e) {
         console.error(LOG, '初始化失败', e);
     }
