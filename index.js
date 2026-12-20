@@ -271,6 +271,8 @@ function parseJsonLoose(raw) {
  * 角色外貌库
  * ------------------------------------------------------------------ */
 
+const ALIAS_BAD = new Set(['她', '他', '它', '你', '我', '她们', '他们', '大家', '众人', '自己', '对方', '那人', '这人']);
+
 function poolEntries() {
     return settings().pool;
 }
@@ -278,7 +280,7 @@ function poolEntries() {
 function matchPoolByText(text) {
     const pool = poolEntries();
     return pool.filter(e => e && e.name && (
-        text.includes(e.name) || (Array.isArray(e.aliases) && e.aliases.some(a => a && text.includes(a)))
+        text.includes(e.name) || (Array.isArray(e.aliases) && e.aliases.some(a => a && a.length >= 2 && !ALIAS_BAD.has(a) && text.includes(a)))
     ));
 }
 
@@ -297,7 +299,9 @@ function mergePool(extracted) {
         const name = String(raw?.name || '').trim();
         if (!name) continue;
         const aliases = (Array.isArray(raw.aliases) ? raw.aliases : [])
-            .map(x => String(x || '').trim()).filter(x => x && x !== name).slice(0, 8);
+            .map(x => String(x || '').trim())
+            .filter(x => x && x !== name && !ALIAS_BAD.has(x))
+            .slice(0, 8);
         let e = pool.find(x =>
             x.name === name ||
             (Array.isArray(x.aliases) && x.aliases.includes(name)) ||
@@ -321,7 +325,7 @@ function mergePool(extracted) {
             if (!e.appearance && app) e.appearance = app;
             if (outfit) e.outfit = outfit;
             if (!e.gender) e.gender = gender;
-            e.aliases = Array.from(new Set([...(e.aliases || []), ...aliases])).filter(x => x && x !== e.name).slice(0, 10);
+            e.aliases = Array.from(new Set([...(e.aliases || []), ...aliases])).filter(x => x && x !== e.name && !ALIAS_BAD.has(x)).slice(0, 10);
             e.updatedAt = Date.now();
         }
         touched.push(e);
