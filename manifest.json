@@ -1,0 +1,13 @@
+{
+  "display_name": "自动生图台",
+  "loading_order": 95,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "kongbai23330",
+  "version": "0.1.0",
+  "homePage": "https://github.com/kongbai23330/st-auto-image-studio",
+  "auto_update": false,
+  "minimum_client_version": "1.12.13"
+}
