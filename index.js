@@ -12,7 +12,7 @@ import { eventSource, event_types } from '../../../events.js';
 
 const MODULE = 'auto_image_studio';
 const LOG = '[自动生图台]';
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const DEFAULT_BASE = 'http://192.168.1.4:8189';
 
 const DEFAULT_SUBJECT =
@@ -254,6 +254,7 @@ function cleanFieldTags(raw) {
     for (const piece of String(raw || '').split(/[,\n，]+/)) {
         const t = cleanTagToken(piece);
         if (!t) continue;
+        if (/^(unknown|none|null|n\/?a|undefined|无|未知|不详)$/i.test(t)) continue;
         if (FIELD_FORBIDDEN.test(t)) continue;
         const key = t.toLowerCase();
         if (seen.has(key)) continue;
@@ -423,16 +424,53 @@ function buildSourceText(ctx, index) {
     return parts.join('\n\n');
 }
 
+// 让生图台服务端（DeepSeek 最低档）分析剧情；不依赖酒馆当前挂的模型
+async function analyzeFromServer(sys, text) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 60000);
+    let res;
+    try {
+        res = await fetch(baseUrl() + '/api/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ system: sys, text }),
+            signal: ctrl.signal,
+        });
+    } catch (e) {
+        throw new Error('连不上生图台分析接口：' + (e?.message || e));
+    } finally {
+        clearTimeout(timer);
+    }
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.ok) {
+        throw new Error(data?.error || ('生图台分析接口 HTTP ' + res.status));
+    }
+    return String(data.content || '');
+}
+
 async function analyzeStory(text) {
     const ctx = getContext();
-    if (typeof ctx.generateRaw !== 'function') throw new Error('当前酒馆版本不支持 generateRaw');
     const sys = ANALYZE_SYSTEM.replace('%known%', knownPoolPrompt(text));
-    const raw = await ctx.generateRaw({
-        systemPrompt: sys,
-        prompt: '【剧情片段】\n' + text,
-        responseLength: 700,
-        quietToLoud: false,
-    });
+    let raw = '';
+    try {
+        raw = await analyzeFromServer(sys, text);
+    } catch (serverErr) {
+        console.warn(LOG, '生图台分析失败，改试酒馆当前模型', serverErr);
+        if (typeof ctx.generateRaw !== 'function') {
+            throw new Error('剧情分析失败：' + (serverErr?.message || serverErr));
+        }
+        try {
+            raw = await ctx.generateRaw({
+                systemPrompt: sys,
+                prompt: '【剧情片段】\n' + text,
+                responseLength: 700,
+                quietToLoud: false,
+            });
+        } catch (stErr) {
+            throw new Error('剧情分析失败（生图台：' + (serverErr?.message || serverErr) +
+                '；酒馆模型：' + (stErr?.message || stErr) + '）');
+        }
+    }
     const data = parseJsonLoose(raw);
     const characters = Array.isArray(data.characters) ? data.characters : [];
     const size = data.size === 'landscape' ? 'landscape' : 'portrait';
@@ -683,7 +721,7 @@ function renderImageCards() {
                 <div class="ais-card-bar">
                     <button type="button" class="ais-mini" data-act="redraw">重绘</button>
                     <button type="button" class="ais-mini" data-act="delete">删除</button>
-                    <details class="ais-tags"><summary>tag</summary><div>${escapeHtml(im.tags || '')}</div></details>
+                    <details class="ais-tags"><summary>tag</summary><div>${escapeHtml(im.tags || '')}${(im.subject || im.scene) ? `<br><br>人物：${escapeHtml(im.subject || '')}<br>场景：${escapeHtml(im.scene || '')}` : ''}${im.fallback ? `<br><span style="color:#e08a8a">⚠ ${escapeHtml(im.fallback)}</span>` : ''}</div></details>
                 </div>
             </div>`).join('');
     }
@@ -738,6 +776,7 @@ async function generateForMessage(index, opts = {}) {
         const st = settings();
         const needAnalysis = st.autoPool || st.personMode !== 'fixed' || st.sceneMode !== 'fixed';
         let analysis = null;
+        let analysisError = '';
         let tags;
         if (needAnalysis) {
             const [tagsRes, analysisRes] = await Promise.allSettled([
@@ -749,6 +788,7 @@ async function generateForMessage(index, opts = {}) {
             if (analysisRes.status === 'fulfilled') {
                 analysis = analysisRes.value;
             } else {
+                analysisError = String(analysisRes.reason?.message || analysisRes.reason || '');
                 console.warn(LOG, '角色分析失败，本次沿用已有档案', analysisRes.reason);
             }
         } else {
@@ -764,6 +804,10 @@ async function generateForMessage(index, opts = {}) {
         }
 
         const { subject, count, scene, young } = resolveFigure(analysis, present, st);
+        const isFallback = st.personMode !== 'fixed' && !present.length && subject === DEFAULT_SUBJECT;
+        const fallbackNote = isFallback
+            ? ('角色没分析出来，用了默认黑短发兜底' + (analysisError ? '（' + analysisError + '）' : ''))
+            : '';
 
         let sizeKey = settings().size;
         if (sizeKey === 'auto') {
@@ -802,6 +846,8 @@ async function generateForMessage(index, opts = {}) {
             path,
             tags: tags.join(', '),
             subject,
+            scene,
+            fallback: fallbackNote,
             chars: st.personMode === 'fixed' ? [] : present.map(c => c.name),
             seed,
             size: sizeKey,
