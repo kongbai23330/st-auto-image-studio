@@ -12,7 +12,7 @@ import { eventSource, event_types } from '../../../events.js';
 
 const MODULE = 'auto_image_studio';
 const LOG = '[自动生图台]';
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const DEFAULT_BASE = 'http://192.168.1.4:8189';
 
 const DEFAULT_SUBJECT =
@@ -24,9 +24,12 @@ const NEG_BASE =
     'out of frame, cropped, face cut off, head out of frame, worst quality, low quality, lowres, ' +
     'bad anatomy, bad hands, extra digits, extra limbs, missing fingers, fused fingers, mutated, ' +
     'deformed, watermark, signature, text, jpeg artifacts, blurry, multiple views, plastic, 3d render, ' +
-    'smile, smiling, grin, smirk, laughing, happy expression, teeth, child, loli, teen, young, petite, ' +
+    'smile, smiling, grin, smirk, laughing, happy expression, teeth, ' +
     'cel shading, flat color, vivid colors, 3d render, plastic, deformed face, bad face, ' +
     'asymmetrical eyes, cross-eyed, ugly, extra people, duplicate character';
+
+// 只在角色本身是成熟体型时才压幼态，避免少女/萝莉角色被压成熟女
+const NEG_YOUNG = 'child, loli, teen, young, petite';
 
 /* ------------------------------------------------------------------ *
  * 工作流模板（job 接口同生图台 gloss 档）
@@ -80,7 +83,7 @@ const WF_TEMPLATE = {
 
 const SPEC_FOR_SERVER = [
     '【本次任务】上面是一段聊天剧情。从里面挑一个最适合画成一张图的瞬间（优先最后一段），写成一张图的提示词。',
-    '【固定配方，禁止重复写】画面的人数与外貌、当前服装、场景、画风都由外部工作流固定提供。你只负责这个画面的动作。',
+    '【禁止重复写】画面的人数与外貌、当前服装、场景、画风都由外部（角色库、剧情分析、工作流）提供。你只负责这个画面的动作。',
     '【只写这些】核心动作 -> 辅助姿态 -> 景别 -> 视线 -> 冷脸表情 -> 手部道具/局部。合计 6~16 个英文小写 danbooru 短 tag，逗号分隔，多词用空格。',
     '【绝对不能写】人数词(1girl/solo/2girls/1boy/mature female/woman等)；任何发型发色瞳色体型词；任何服装词；任何场景光线画风质量词(library/bookshelf/window/sunlight/warm/painterly/masterpiece等)；任何笑容类词(smile/smiling/grin/smirk/laughing/happy/blush/open mouth)。',
     '【景别】只写一个：close-up / upper body / medium shot / cowboy shot / full body / wide shot，且要容得下动作（坐姿、涉及腿、跪姿至少 medium shot 或 full body）。',
@@ -91,7 +94,7 @@ const SPEC_FOR_SERVER = [
 
 const SPEC_FOR_ST = [
     '你是 danbooru tag 编写员。把下面的聊天剧情挑一个最适合画的瞬间，写成一张图的姿势提示词。',
-    '固定配方（人数外貌、服装、场景、画风）已经由工作流写好，禁止输出：人数词、发型发色瞳色体型、服装、场景、光线、画风、质量词、任何笑容词。',
+    '人数外貌、服装、场景、画风由外部（角色库和剧情分析）提供，禁止输出：人数词、发型发色瞳色体型、服装、场景、光线、画风、质量词、任何笑容词。',
     '只写：核心动作 -> 辅助姿态 -> 一个景别(close-up/upper body/medium shot/cowboy shot/full body/wide shot) -> 一个视线(looking at viewer/looking away/looking down/looking at viewer等) -> 一个冷脸表情(expressionless/serious/frown/pout/half-closed eyes) -> 手部道具。',
     '6~16 个英文小写 tag，逗号分隔。只输出这一行 tag，不要解释、不要引号、不要换行。',
 ].join('\n');
@@ -109,14 +112,16 @@ const POSE_FORBIDDEN = [
 
 const ANALYZE_SYSTEM = `你是剧情插画的角色与画面分析员。读下面这段剧情（可能是中文小说片段），只输出一个 JSON 对象，不要解释、不要 markdown、不要代码块。
 输出格式：
-{"characters":[{"name":"角色的名字","aliases":["别名或称呼"],"gender":"female|male|other","appearance":"英文 danbooru 外貌 tag","outfit":"英文 danbooru 当前服装 tag"}],"size":"portrait|landscape"}
+{"characters":[{"name":"角色的名字","aliases":["别名或称呼"],"gender":"female|male|other","appearance":"英文 danbooru 外貌 tag","outfit":"英文 danbooru 当前服装 tag"}],"lead":{"gender":"female|male|other","appearance":"英文 danbooru 外貌 tag","outfit":"英文 danbooru 当前服装 tag"},"scene":"英文 danbooru 场景/光线 tag","size":"portrait|landscape"}
 规则：
-1. 只收录这段剧情里实际在场、有名字或被明确指代的角色；旁白、群体、路人不收录。没有就输出空数组 []。
-2. appearance 只写固定外貌：体型、发色发型、瞳色、脸型、肤色、年龄感、兽耳/角/伤疤等永久特征。用英文小写 danbooru 短 tag，逗号分隔。例如：mature female, short black hair, bob cut, blunt bangs, red eyes, large breasts。不要写服装、表情、动作、场景、画风、质量词。剧情没写到的永久特征不要瞎编，空着即可。
+1. characters 只收录这段剧情里实际在场、有专有名（人名）的角色；旁白、群体、路人、“她/他/少女/银发少女/男人”这类称呼都不收录，通称主体只写进 lead。没有就输出空数组 []。
+2. appearance 只写固定外貌：体型、发色发型、瞳色、脸型、肤色、年龄感、兽耳/角/伤疤等永久特征。用英文小写 danbooru 短 tag，逗号分隔。例如：mature female, short black hair, bob cut, blunt bangs, red eyes, large breasts。不要写服装、表情、动作、场景、画风、质量词。
 3. outfit 只写当前这场戏穿的衣服，英文短 tag，例如：black off-shoulder dress, long sleeves, high slit。
-4. 如果【已知角色档案】里已有同名角色，appearance 必须原样照抄档案里的值，不要改写；outfit 按本段剧情更新。
-5. size：画面更适合竖构图 portrait 还是横构图 landscape。
-6. name 必须用剧情原文里的名字。
+4. 如果【已知角色档案】里已有同名角色，appearance 必须原样照抄档案里的值，不要改写；如果档案里 appearance 为空，或【已知角色档案】里没有这个角色，就按本段剧情（包括外貌、年龄、体型、发色、瞳色等描写）填写，剧情完全没写的特征不要编。outfit 按本段剧情更新。
+5. lead 是这个画面里要画的主体人物（只有一个人时就是他/她），即使没名字、只用“她/他/少女/男人”指代也要填。若主体已在 characters 里且外貌服装齐全，lead 可以是同一个人的精简版；若画面没有明确主体，lead 输出空对象 {}。剧情里没写的外貌不要编，但性别必须判断。
+6. scene 只写当前场景与光线：地点、室内/室外、时间、天气、光源，最多 8 个英文小写 danbooru tag，逗号分隔，例如：indoor, library, bookshelf, window, warm sunlight, backlighting 或 outdoor, rainy night, street, neon lights, wet ground。不写人物、动作、服装、画风、质量词。
+7. size：画面更适合竖构图 portrait 还是横构图 landscape。
+8. name 必须用剧情原文里的名字。
 【已知角色档案】
 %known%`;
 
@@ -134,6 +139,8 @@ const DEFAULT_SETTINGS = {
     extra: '',
     lastTags: '',
     autoPool: true,
+    personMode: 'story',
+    sceneMode: 'story',
     scene: DEFAULT_SCENE,
     pool: [],
 };
@@ -292,12 +299,15 @@ function knownPoolPrompt(text) {
     ).join('\n');
 }
 
+// 通称（少女、银发少女、男人…）不算角色名，不进角色池
+const GENERIC_NAME = /^.{0,6}(少女|少年|女孩|男孩|女人|男人|女子|男子|女生|男生|老人|老者|孩子|女郎|小姐|先生|陌生人|路人)$/;
+
 function mergePool(extracted) {
     const pool = poolEntries();
     const touched = [];
     for (const raw of extracted || []) {
         const name = String(raw?.name || '').trim();
-        if (!name) continue;
+        if (!name || GENERIC_NAME.test(name)) continue;
         const aliases = (Array.isArray(raw.aliases) ? raw.aliases : [])
             .map(x => String(x || '').trim())
             .filter(x => x && x !== name && !ALIAS_BAD.has(x))
@@ -365,6 +375,37 @@ function buildSubject(chars) {
     return [head.join(', '), ...body].filter(Boolean).join(', ');
 }
 
+// 没有具名角色时，用分析结果里的主体人物拼外貌；没给外貌则返回空串
+function buildLeadSubject(lead) {
+    if (!lead || typeof lead !== 'object') return '';
+    const app = cleanFieldTags(lead.appearance);
+    const outfit = cleanFieldTags(lead.outfit);
+    if (!app && !outfit) return '';
+    const gender = lead.gender === 'male' ? '1boy, solo' : (lead.gender === 'other' ? '1other, solo' : '1girl, solo');
+    return [gender, app, outfit].filter(Boolean).join(', ');
+}
+
+// 按设置决定这一张图的主体、人数、场景，以及是否保留幼态特征
+function resolveFigure(analysis, present, st) {
+    let subject;
+    let count;
+    if (st.personMode === 'fixed') {
+        subject = DEFAULT_SUBJECT;
+        count = 1;
+    } else if (present.length) {
+        subject = buildSubject(present);
+        count = present.length;
+    } else {
+        const leadSubject = analysis ? buildLeadSubject(analysis.lead) : '';
+        subject = leadSubject || DEFAULT_SUBJECT;
+        count = 1;
+    }
+    const fallbackScene = String(st.scene || '').trim() || DEFAULT_SCENE;
+    const scene = (st.sceneMode === 'fixed' ? '' : (analysis?.scene || '')) || fallbackScene;
+    const young = !/\b(mature|milf|adult|older|aged)\b/i.test(subject);
+    return { subject, count, scene, young };
+}
+
 /* ------------------------------------------------------------------ *
  * 剧情分析 & 提示词
  * ------------------------------------------------------------------ */
@@ -395,7 +436,9 @@ async function analyzeStory(text) {
     const data = parseJsonLoose(raw);
     const characters = Array.isArray(data.characters) ? data.characters : [];
     const size = data.size === 'landscape' ? 'landscape' : 'portrait';
-    return { characters, size };
+    const lead = data.lead && typeof data.lead === 'object' && !Array.isArray(data.lead) ? data.lead : null;
+    const scene = cleanFieldTags(data.scene);
+    return { characters, size, lead, scene };
 }
 
 async function tagsFromServer(text) {
@@ -466,20 +509,22 @@ async function buildTags(text) {
  * ComfyUI（经生图台 /comfy 代理）
  * ------------------------------------------------------------------ */
 
-function buildNegative(count) {
-    if (count <= 1) return NEG_BASE;
-    return NEG_BASE
+function buildNegative(count, opts = {}) {
+    let neg = NEG_BASE;
+    if (!opts.young) neg += ', ' + NEG_YOUNG;
+    if (count <= 1) return neg;
+    return neg
         .replace(/\s*,\s*extra people\b/gi, '')
         .replace(/\s*,\s*duplicate character\b/gi, '');
 }
 
-function buildWorkflow({ subject, scene, tags, w, h, seed, count }) {
+function buildWorkflow({ subject, scene, tags, w, h, seed, count, young }) {
     const wf = structuredClone(WF_TEMPLATE);
     wf['2'].inputs.text = wf['2'].inputs.text
         .replace('%subject%', subject)
         .replace('%scene%', scene)
         .replace('%prompt%', tags);
-    wf['3'].inputs.text = buildNegative(count);
+    wf['3'].inputs.text = buildNegative(count, { young });
     wf['4'].inputs.width = w;
     wf['4'].inputs.height = h;
     wf['5'].inputs.seed = seed;
@@ -690,9 +735,11 @@ async function generateForMessage(index, opts = {}) {
         showPill('自动生图台：写提示词…');
         const text = buildSourceText(ctx, index);
 
+        const st = settings();
+        const needAnalysis = st.autoPool || st.personMode !== 'fixed' || st.sceneMode !== 'fixed';
         let analysis = null;
         let tags;
-        if (settings().autoPool) {
+        if (needAnalysis) {
             const [tagsRes, analysisRes] = await Promise.allSettled([
                 buildTags(text),
                 analyzeStory(text),
@@ -710,15 +757,13 @@ async function generateForMessage(index, opts = {}) {
 
         let present = [];
         if (analysis && analysis.characters.length) {
-            if (settings().autoPool) mergePool(analysis.characters);
+            if (st.autoPool) mergePool(analysis.characters);
             present = resolvePresent(analysis.characters, text);
         } else {
             present = matchPoolByText(text).slice(0, 3);
         }
 
-        const count = present.length || 1;
-        const subject = buildSubject(present);
-        const scene = String(settings().scene || '').trim() || DEFAULT_SCENE;
+        const { subject, count, scene, young } = resolveFigure(analysis, present, st);
 
         let sizeKey = settings().size;
         if (sizeKey === 'auto') {
@@ -727,7 +772,7 @@ async function generateForMessage(index, opts = {}) {
         const [w, h] = sizeKey === 'landscape' ? [1216, 832] : [832, 1216];
         const seed = Math.floor(Math.random() * 2 ** 31);
         const wf = buildWorkflow({
-            subject, scene, tags: tags.join(', '), w, h, seed, count,
+            subject, scene, tags: tags.join(', '), w, h, seed, count, young,
         });
 
         settings().lastTags = tags.join(', ');
@@ -757,7 +802,7 @@ async function generateForMessage(index, opts = {}) {
             path,
             tags: tags.join(', '),
             subject,
-            chars: present.map(c => c.name),
+            chars: st.personMode === 'fixed' ? [] : present.map(c => c.name),
             seed,
             size: sizeKey,
             ms,
@@ -1081,6 +1126,21 @@ function buildPanel() {
                 <span class="ais-hint" style="margin:0">自动识别剧情里的角色、记录外貌和当前服装，出图时套用</span>
             </div>
             <div class="ais-row">
+                <label for="ais_person_mode">人物来源</label>
+                <select id="ais_person_mode">
+                    <option value="story">按剧情角色（角色池优先）</option>
+                    <option value="fixed">固定黑短发熟女（原配方）</option>
+                </select>
+            </div>
+            <div class="ais-hint">按剧情角色：用角色档案里的外貌和服装；剧情里的无名主角用分析出的外貌；都没识别到才回退默认黑短发。</div>
+            <div class="ais-row">
+                <label for="ais_scene_mode">场景来源</label>
+                <select id="ais_scene_mode">
+                    <option value="story">跟随剧情（每张自动）</option>
+                    <option value="fixed">固定用下面的场景词</option>
+                </select>
+            </div>
+            <div class="ais-row">
                 <label for="ais_size">画幅</label>
                 <select id="ais_size">
                     <option value="portrait">竖图 832×1216（二遍后 1120×1640）</option>
@@ -1101,10 +1161,10 @@ function buildPanel() {
                 <input id="ais_minlen" type="number" min="0" max="2000" step="10">
             </div>
             <div class="ais-row">
-                <label for="ais_scene">固定场景词</label>
+                <label for="ais_scene">默认场景词</label>
                 <input id="ais_scene" type="text" placeholder="${DEFAULT_SCENE}">
             </div>
-            <div class="ais-hint">写死在每张图里的环境/光线 tag（英文逗号分隔），默认是暖光书房。</div>
+            <div class="ais-hint">跟随剧情时作为“分析没给场景”的兜底；固定场景时每张图都用它（英文逗号分隔），默认是暖光书房。</div>
             <div class="ais-row">
                 <label for="ais_extra">额外要求</label>
                 <textarea id="ais_extra" placeholder="可选，例如：镜头更近一点 / 多画手部动作（不要写人物外貌服装）"></textarea>
@@ -1156,6 +1216,8 @@ function buildPanel() {
     bindSetting('ais_base', 'base', v => String(v || '').trim());
     bindSetting('ais_auto', 'auto', null);
     bindSetting('ais_pool_auto', 'autoPool', null);
+    bindSetting('ais_person_mode', 'personMode', null);
+    bindSetting('ais_scene_mode', 'sceneMode', null);
     bindSetting('ais_size', 'size', null);
     bindSetting('ais_every', 'every', v => Math.max(1, parseInt(v, 10) || 1));
     bindSetting('ais_cooldown', 'cooldown', v => Math.max(0, parseInt(v, 10) || 0));
