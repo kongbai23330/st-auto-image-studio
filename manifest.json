@@ -3,10 +3,10 @@
   "loading_order": 95,
   "requires": [],
   "optional": [],
-  "js": "index.js?ver=0.4.0",
+  "js": "index.js?ver=0.5.0",
   "css": "style.css",
   "author": "kongbai23330",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "homePage": "https://github.com/kongbai23330/st-auto-image-studio",
   "auto_update": false,
   "minimum_client_version": "1.12.13"

@@ -12,7 +12,7 @@ import { eventSource, event_types } from '../../../events.js';
 
 const MODULE = 'auto_image_studio';
 const LOG = '[自动生图台]';
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const DEFAULT_BASE = 'http://192.168.1.4:8189';
 
 const DEFAULT_SUBJECT =
@@ -110,16 +110,16 @@ const POSE_FORBIDDEN = [
     /\b(masterpiece|best quality|high quality|very aesthetic|absurdres|highres|detailed|4k|8k|cinematic|bokeh|depth of field|soft shading|semi-realistic|warmgloss|painterly)\b/i,
 ];
 
-const ANALYZE_SYSTEM = `你是剧情插画的角色与画面分析员。读下面这段剧情（可能是中文小说片段），只输出一个 JSON 对象，不要解释、不要 markdown、不要代码块。
+const ANALYZE_SYSTEM = `你是剧情插画的角色与画面分析员。输入可能包含【当前角色卡】【上一段剧情】【剧情正文】。读完后只输出一个 JSON 对象，不要解释、不要 markdown、不要代码块。
 输出格式：
 {"characters":[{"name":"角色的名字","aliases":["别名或称呼"],"gender":"female|male|other","appearance":"英文 danbooru 外貌 tag","outfit":"英文 danbooru 当前服装 tag"}],"lead":{"gender":"female|male|other","appearance":"英文 danbooru 外貌 tag","outfit":"英文 danbooru 当前服装 tag"},"scene":"英文 danbooru 场景/光线 tag","size":"portrait|landscape"}
 规则：
-1. characters 只收录这段剧情里实际在场、有专有名（人名）的角色；旁白、群体、路人、“她/他/少女/银发少女/男人”这类称呼都不收录，通称主体只写进 lead。没有就输出空数组 []。
+1. characters 收录【剧情正文】里实际在场、有专有名（人名）的角色，【当前角色卡】对应的主角也算在场角色（名字用角色卡里的名字）；旁白、群体、路人、以及“她/他/少女/银发少女/男人”这类通称不收录，通称主体只写进 lead。没有就输出空数组 []。
 2. appearance 只写固定外貌：体型、发色发型、瞳色、脸型、肤色、年龄感、兽耳/角/伤疤等永久特征。用英文小写 danbooru 短 tag，逗号分隔。例如：mature female, short black hair, bob cut, blunt bangs, red eyes, large breasts。不要写服装、表情、动作、场景、画风、质量词。
 3. outfit 只写当前这场戏穿的衣服，英文短 tag，例如：black off-shoulder dress, long sleeves, high slit。
-4. 如果【已知角色档案】里已有同名角色，appearance 必须原样照抄档案里的值，不要改写；如果档案里 appearance 为空，或【已知角色档案】里没有这个角色，就按本段剧情（包括外貌、年龄、体型、发色、瞳色等描写）填写，剧情完全没写的特征不要编。outfit 按本段剧情更新。
-5. lead 是这个画面里要画的主体人物（只有一个人时就是他/她），即使没名字、只用“她/他/少女/男人”指代也要填。若主体已在 characters 里且外貌服装齐全，lead 可以是同一个人的精简版；若画面没有明确主体，lead 输出空对象 {}。剧情里没写的外貌不要编，但性别必须判断。
-6. scene 只写当前场景与光线：地点、室内/室外、时间、天气、光源，最多 8 个英文小写 danbooru tag，逗号分隔，例如：indoor, library, bookshelf, window, warm sunlight, backlighting 或 outdoor, rainy night, street, neon lights, wet ground。不写人物、动作、服装、画风、质量词。
+4. 如果【已知角色档案】里已有同名角色，appearance 必须原样照抄档案里的值，不要改写；如果档案里 appearance 为空，或档案里没有这个角色，就从【当前角色卡】和【剧情正文】里找外貌、年龄、体型、发色、瞳色、服装描写来填写。角色卡设定是重要依据。
+5. lead 是这个画面里要画的主体人物（只有一个人时就是他/她），即使没名字、只用“她/他/少女/男人”指代也要填。外貌和服装优先从【剧情正文】【当前角色卡】【已知角色档案】里找；若所有来源都完全没写，按角色气质给一套合理、常见的外貌和当场合身的服装，不要留空、不要写 unknown。lead 的性别必须判断。
+6. scene 只写当前场景与光线：地点、室内/室外、时间、天气、光源，最多 8 个英文小写 danbooru tag，逗号分隔，例如：indoor, library, bookshelf, window, warm sunlight, backlighting 或 outdoor, rainy night, street, neon lights, wet ground。优先按剧情，其次按【当前角色卡】的场景设定；剧情没明说就给一个与动作、人物关系相称的常见场景（例如 indoor, bedroom, soft lighting 或 indoor, living room, sofa, evening），不要留空。不写人物、动作、服装、画风、质量词。
 7. size：画面更适合竖构图 portrait 还是横构图 landscape。
 8. name 必须用剧情原文里的名字。
 【已知角色档案】
@@ -402,7 +402,10 @@ function resolveFigure(analysis, present, st) {
         count = 1;
     }
     const fallbackScene = String(st.scene || '').trim() || DEFAULT_SCENE;
-    const scene = (st.sceneMode === 'fixed' ? '' : (analysis?.scene || '')) || fallbackScene;
+    // 剧情模式没分析出场景时，用中性室内兜底，别再固定成书房
+    const scene = st.sceneMode === 'fixed'
+        ? fallbackScene
+        : ((analysis?.scene || '').trim() || 'indoor, soft lighting');
     const young = !/\b(mature|milf|adult|older|aged)\b/i.test(subject);
     return { subject, count, scene, young };
 }
@@ -421,6 +424,47 @@ function buildSourceText(ctx, index) {
         if (u) parts.push('用户：' + u.slice(-350));
     }
     parts.push('剧情正文：' + cleanText(msg.mes).slice(-1300));
+    return parts.join('\n\n');
+}
+
+// 分析专用：多带上一段剧情 + 当前角色卡设定（角色外貌/场景常写在角色卡里，不在每段正文里）
+function buildAnalyzeText(ctx, index) {
+    const chat = ctx.chat || [];
+    const msg = chat[index];
+    const parts = [];
+    const prev = chat[index - 1];
+    let prevAI = '';
+    if (prev && prev.is_user && typeof prev.mes === 'string') {
+        const u = cleanText(prev.mes);
+        if (u) parts.push('用户：' + u.slice(-400));
+    }
+    const prevMsg = chat[index - 2];
+    if (prevMsg && !prevMsg.is_user && typeof prevMsg.mes === 'string') {
+        prevAI = cleanText(prevMsg.mes);
+        if (prevAI) parts.push('【上一段剧情】\n' + prevAI.slice(-700));
+    }
+    const cur = cleanText(msg?.mes || '');
+    try {
+        const chars = Array.isArray(ctx.characters) ? ctx.characters : [];
+        const picked = [];
+        if (ctx.groupId) {
+            for (const c of chars) {
+                if (c && c.name && (cur.includes(c.name) || prevAI.includes(c.name))) picked.push(c);
+            }
+            if (picked.length > 3) picked.length = 3;
+        } else {
+            const card = chars[Number(ctx.characterId)];
+            if (card) picked.push(card);
+        }
+        for (const card of picked) {
+            const info = [];
+            if (card.name) info.push('名字：' + card.name);
+            if (card.description) info.push('设定：' + cleanText(card.description).slice(0, 1500));
+            if (card.scenario) info.push('场景设定：' + cleanText(card.scenario).slice(0, 500));
+            if (info.length) parts.push('【当前角色卡】\n' + info.join('\n'));
+        }
+    } catch { /* ignore */ }
+    parts.push('【剧情正文】\n' + cur.slice(-1600));
     return parts.join('\n\n');
 }
 
@@ -450,7 +494,8 @@ async function analyzeFromServer(sys, text) {
 
 async function analyzeStory(text) {
     const ctx = getContext();
-    const sys = ANALYZE_SYSTEM.replace('%known%', knownPoolPrompt(text));
+    const knownContext = text + ' ' + (ctx.name2 || '');
+    const sys = ANALYZE_SYSTEM.replace('%known%', knownPoolPrompt(knownContext));
     let raw = '';
     try {
         raw = await analyzeFromServer(sys, text);
@@ -781,7 +826,7 @@ async function generateForMessage(index, opts = {}) {
         if (needAnalysis) {
             const [tagsRes, analysisRes] = await Promise.allSettled([
                 buildTags(text),
-                analyzeStory(text),
+                analyzeStory(buildAnalyzeText(ctx, index)),
             ]);
             if (tagsRes.status === 'rejected') throw tagsRes.reason;
             tags = tagsRes.value;
@@ -1105,7 +1150,7 @@ function bindPoolUI() {
             return;
         }
         const ctx = getContext();
-        const text = buildSourceText(ctx, idx);
+        const text = buildAnalyzeText(ctx, idx);
         setStatus('分析剧情角色中…');
         try {
             const data = await analyzeStory(text);
@@ -1210,7 +1255,7 @@ function buildPanel() {
                 <label for="ais_scene">默认场景词</label>
                 <input id="ais_scene" type="text" placeholder="${DEFAULT_SCENE}">
             </div>
-            <div class="ais-hint">跟随剧情时作为“分析没给场景”的兜底；固定场景时每张图都用它（英文逗号分隔），默认是暖光书房。</div>
+            <div class="ais-hint">仅「固定用下面的场景词」时生效；跟随剧情时按剧情自动给场景。默认是暖光书房。</div>
             <div class="ais-row">
                 <label for="ais_extra">额外要求</label>
                 <textarea id="ais_extra" placeholder="可选，例如：镜头更近一点 / 多画手部动作（不要写人物外貌服装）"></textarea>
