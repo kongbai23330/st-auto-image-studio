@@ -1,7 +1,7 @@
 /**
- * 自动生图台 · SillyTavern 扩展 v0.2.0
+ * 自动生图台 · SillyTavern 扩展 v0.6.0
  *
- * 聊天剧情 -> 生图台写提示词 + 维护角色外貌库 -> 黑短发熟女 gloss 工作流 -> 图片内嵌回对应楼层
+ * 聊天剧情 -> 生图台写提示词 + 维护角色外貌库 -> 按剧情人物/场景出图 -> 图片内嵌回对应楼层
  *
  * 电脑端依赖：ComfyUI(8188) + 生图台(8190) + lan_proxy(8189)，模型 blkstyle_v2_ep008.safetensors
  */
@@ -12,7 +12,7 @@ import { eventSource, event_types } from '../../../events.js';
 
 const MODULE = 'auto_image_studio';
 const LOG = '[自动生图台]';
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const DEFAULT_BASE = 'http://192.168.1.4:8189';
 
 const DEFAULT_SUBJECT =
@@ -358,7 +358,7 @@ function resolvePresent(analysisChars, text) {
 }
 
 function buildSubject(chars) {
-    if (!chars || !chars.length) return DEFAULT_SUBJECT;
+    if (!chars || !chars.length) return '';
     const list = chars.slice(0, 3);
     if (list.length === 1) {
         const c = list[0];
@@ -387,27 +387,45 @@ function buildLeadSubject(lead) {
 }
 
 // 按设置决定这一张图的主体、人数、场景，以及是否保留幼态特征
-function resolveFigure(analysis, present, st) {
-    let subject;
-    let count;
-    if (st.personMode === 'fixed') {
-        subject = DEFAULT_SUBJECT;
-        count = 1;
-    } else if (present.length) {
-        subject = buildSubject(present);
-        count = present.length;
-    } else {
-        const leadSubject = analysis ? buildLeadSubject(analysis.lead) : '';
-        subject = leadSubject || DEFAULT_SUBJECT;
-        count = 1;
+// 人物不兜底：按剧情模式分析不出人物时直接抛错，绝不用默认黑短发顶替
+function resolveFigure(analysis, present, st, analysisError) {
+    const fixedPerson = st.personMode === 'fixed';
+    let subject = fixedPerson ? DEFAULT_SUBJECT : '';
+    let count = 1;
+    let note = '';
+    if (!fixedPerson) {
+        if (present.length) {
+            const usable = present.filter(c => cleanFieldTags(c.appearance) || cleanFieldTags(c.outfit));
+            if (usable.length) {
+                subject = buildSubject(usable);
+                count = usable.length;
+            }
+        }
+        if (!subject) {
+            subject = buildLeadSubject(analysis?.lead);
+        }
+        if (!subject) {
+            const why = analysisError
+                ? '剧情分析失败（' + analysisError + '）'
+                : (analysis ? '剧情里没分析出可画的人物外貌' : '没拿到剧情分析结果');
+            throw new Error('不出图：' + why + '。可在设置的角色池里手动添加该角色，再点“重试”');
+        }
+        if (analysisError && present.length) {
+            note = '剧情分析失败，用了角色池里已有的档案';
+        }
     }
-    const fallbackScene = String(st.scene || '').trim() || DEFAULT_SCENE;
-    // 剧情模式没分析出场景时，用中性室内兜底，别再固定成书房
-    const scene = st.sceneMode === 'fixed'
-        ? fallbackScene
-        : ((analysis?.scene || '').trim() || 'indoor, soft lighting');
+    let scene;
+    if (st.sceneMode === 'fixed') {
+        scene = String(st.scene || '').trim() || DEFAULT_SCENE;
+    } else {
+        scene = (analysis?.scene || '').trim();
+        if (!scene) {
+            scene = 'indoor, soft lighting';
+            note = (note ? note + '；' : '') + '剧情没给场景，用了中性室内光线';
+        }
+    }
     const young = !/\b(mature|milf|adult|older|aged)\b/i.test(subject);
-    return { subject, count, scene, young };
+    return { subject, count, scene, young, note };
 }
 
 /* ------------------------------------------------------------------ *
@@ -709,6 +727,7 @@ async function attachImage(ctx, index, info, replaceId) {
     if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
     const slot = msg.extra.auto_image_studio || (msg.extra.auto_image_studio = {});
     if (!Array.isArray(slot.images)) slot.images = [];
+    slot.lastError = null;
     const id = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const entry = { id, ...info };
     if (replaceId) {
@@ -720,6 +739,61 @@ async function attachImage(ctx, index, info, replaceId) {
     }
     if (typeof ctx.saveChat === 'function') await ctx.saveChat();
     renderImageCards();
+}
+
+// 出图失败时把原因记到这一楼，渲染成楼层里的错误条，手机上也看得见
+async function recordError(ctx, index, message) {
+    const msg = ctx.chat?.[index];
+    if (!msg) return;
+    if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
+    const slot = msg.extra.auto_image_studio || (msg.extra.auto_image_studio = {});
+    slot.lastError = { message: String(message || '未知错误'), ts: Date.now() };
+    if (typeof ctx.saveChat === 'function') {
+        try { await ctx.saveChat(); } catch { /* ignore */ }
+    }
+    renderImageCards();
+}
+
+async function clearError(ctx, index) {
+    const msg = ctx.chat?.[index];
+    if (!msg?.extra?.auto_image_studio) return;
+    msg.extra.auto_image_studio.lastError = null;
+    if (typeof ctx.saveChat === 'function') {
+        try { await ctx.saveChat(); } catch { /* ignore */ }
+    }
+    renderImageCards();
+}
+
+function closeLightbox() {
+    document.removeEventListener('keydown', onLightboxKey);
+    document.getElementById('ais-lightbox')?.remove();
+}
+
+function onLightboxKey(e) {
+    if (e.key === 'Escape') closeLightbox();
+}
+
+function openLightbox(src) {
+    if (!src) return;
+    closeLightbox();
+    const lb = document.createElement('div');
+    lb.id = 'ais-lightbox';
+    lb.setAttribute('role', 'dialog');
+    lb.setAttribute('aria-label', '图片放大');
+    lb.innerHTML = `
+        <button type="button" class="ais-lb-close" aria-label="返回聊天">
+            <span class="ais-lb-arrow">←</span> 返回
+        </button>
+        <img src="${escapeHtml(src)}" alt="放大图">
+    `;
+    lb.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeLightbox();
+    });
+    lb.querySelector('img')?.addEventListener('click', e => e.stopPropagation());
+    document.body.appendChild(lb);
+    document.addEventListener('keydown', onLightboxKey);
 }
 
 async function removeImage(ctx, index, id) {
@@ -739,9 +813,10 @@ function renderImageCards() {
         if (!Number.isInteger(idx)) continue;
         const msg = chat[idx];
         const images = messageImages(msg);
+        const err = msg?.extra?.auto_image_studio?.lastError || null;
         const block = el.querySelector('.mes_block');
         let box = el.querySelector('.ais-gallery');
-        if (!images.length || !block) {
+        if ((!images.length && !err) || !block) {
             if (box) box.remove();
             continue;
         }
@@ -755,38 +830,52 @@ function renderImageCards() {
                 block.appendChild(box);
             }
         }
-        const sig = JSON.stringify(images.map(i => i.id));
+        const sig = JSON.stringify([images.map(i => i.id), err?.message || '', err?.ts || 0]);
         if (box.dataset.sig === sig) continue;
         box.dataset.sig = sig;
-        box.innerHTML = images.map(im => `
+        const errHtml = err ? `
+            <div class="ais-error">
+                <div class="ais-error-msg">没出图：${escapeHtml(err.message || '未知错误')}</div>
+                <div class="ais-error-acts">
+                    <button type="button" class="ais-mini" data-act="redraw" data-mes="${idx}">重试</button>
+                    <button type="button" class="ais-mini" data-act="dismiss" data-mes="${idx}">隐藏</button>
+                </div>
+            </div>` : '';
+        const cardsHtml = images.map(im => `
             <div class="ais-card" data-mes="${idx}" data-id="${escapeHtml(im.id)}">
-                <a class="ais-card-img" href="${escapeHtml(im.path)}" target="_blank" rel="noopener">
+                <button type="button" class="ais-card-img" data-act="zoom" aria-label="放大查看">
                     <img src="${escapeHtml(im.path)}" alt="插图" loading="lazy">
-                </a>
+                </button>
                 <div class="ais-card-bar">
                     <button type="button" class="ais-mini" data-act="redraw">重绘</button>
                     <button type="button" class="ais-mini" data-act="delete">删除</button>
                     <details class="ais-tags"><summary>tag</summary><div>${escapeHtml(im.tags || '')}${(im.subject || im.scene) ? `<br><br>人物：${escapeHtml(im.subject || '')}<br>场景：${escapeHtml(im.scene || '')}` : ''}${im.fallback ? `<br><span style="color:#e08a8a">⚠ ${escapeHtml(im.fallback)}</span>` : ''}</div></details>
                 </div>
             </div>`).join('');
+        box.innerHTML = errHtml + cardsHtml;
     }
 }
 
 function bindGalleryClicks() {
     document.addEventListener('click', async e => {
-        const btn = e.target?.closest?.('.ais-card [data-act]');
+        const btn = e.target?.closest?.('.ais-gallery [data-act]');
         if (!btn) return;
         e.preventDefault();
         e.stopPropagation();
         const card = btn.closest('.ais-card');
-        const mesId = Number(card?.dataset.mes);
-        const id = card?.dataset.id;
-        if (!Number.isInteger(mesId) || !id) return;
+        const mesId = Number(btn.dataset.mes ?? card?.dataset.mes);
+        const id = btn.dataset.id ?? card?.dataset.id ?? '';
+        if (!Number.isInteger(mesId)) return;
         const act = btn.dataset.act;
-        if (act === 'delete') {
-            await removeImage(getContext(), mesId, id);
+        if (act === 'zoom') {
+            const imgEl = card?.querySelector('img');
+            if (imgEl) openLightbox(imgEl.currentSrc || imgEl.src);
+        } else if (act === 'dismiss') {
+            await clearError(getContext(), mesId);
+        } else if (act === 'delete') {
+            if (id) await removeImage(getContext(), mesId, id);
         } else if (act === 'redraw') {
-            generateForMessage(mesId, { replaceId: id });
+            generateForMessage(mesId, id ? { replaceId: id } : {});
         }
     }, true);
 }
@@ -848,11 +937,8 @@ async function generateForMessage(index, opts = {}) {
             present = matchPoolByText(text).slice(0, 3);
         }
 
-        const { subject, count, scene, young } = resolveFigure(analysis, present, st);
-        const isFallback = st.personMode !== 'fixed' && !present.length && subject === DEFAULT_SUBJECT;
-        const fallbackNote = isFallback
-            ? ('角色没分析出来，用了默认黑短发兜底' + (analysisError ? '（' + analysisError + '）' : ''))
-            : '';
+        const fig = resolveFigure(analysis, present, st, analysisError);
+        const { subject, count, scene, young, note: fallbackNote } = fig;
 
         let sizeKey = settings().size;
         if (sizeKey === 'auto') {
@@ -907,6 +993,7 @@ async function generateForMessage(index, opts = {}) {
         const msgText = e?.message || String(e);
         setStatus(msgText, 'err');
         notify(msgText, 'error');
+        recordError(ctx, index, msgText);
     } finally {
         busy = false;
         hidePill();
@@ -1177,8 +1264,8 @@ async function testConnection() {
             const r2 = await fetch(baseUrl() + '/comfy/system_stats', { cache: 'no-store' });
             comfy = r2.ok;
         } catch { /* ignore */ }
-        if (comfy) setStatus('连接正常：生图台与 ComfyUI 都在线', 'ok');
-        else setStatus('生图台在线，但 ComfyUI 没响应（8188 没开？）', 'warn');
+        if (comfy) setStatus('连接正常：生图台与 ComfyUI 都在线（扩展 v' + VERSION + '）', 'ok');
+        else setStatus('生图台在线，但 ComfyUI 没响应（8188 没开？）（扩展 v' + VERSION + '）', 'warn');
     } catch (e) {
         setStatus('连不上生图台：' + (e?.message || e), 'err');
     }
@@ -1198,6 +1285,7 @@ function buildPanel() {
     panel.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
             <b>自动生图台</b>
+            <span class="ais-ver">v${VERSION}</span>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
@@ -1223,7 +1311,7 @@ function buildPanel() {
                     <option value="fixed">固定黑短发熟女（原配方）</option>
                 </select>
             </div>
-            <div class="ais-hint">按剧情角色：用角色档案里的外貌和服装；剧情里的无名主角用分析出的外貌；都没识别到才回退默认黑短发。</div>
+            <div class="ais-hint">按剧情角色：用角色档案里的外貌和服装；剧情里的无名主角用分析出的外貌；分析不出人物时直接报错，不再用默认黑短发兜底。</div>
             <div class="ais-row">
                 <label for="ais_scene_mode">场景来源</label>
                 <select id="ais_scene_mode">
@@ -1255,7 +1343,7 @@ function buildPanel() {
                 <label for="ais_scene">默认场景词</label>
                 <input id="ais_scene" type="text" placeholder="${DEFAULT_SCENE}">
             </div>
-            <div class="ais-hint">仅「固定用下面的场景词」时生效；跟随剧情时按剧情自动给场景。默认是暖光书房。</div>
+            <div class="ais-hint">仅「固定用下面的场景词」时生效；跟随剧情时按剧情自动给场景，剧情没写场景时用中性室内光线。默认是暖光书房。</div>
             <div class="ais-row">
                 <label for="ais_extra">额外要求</label>
                 <textarea id="ais_extra" placeholder="可选，例如：镜头更近一点 / 多画手部动作（不要写人物外貌服装）"></textarea>
